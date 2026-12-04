@@ -1,0 +1,26 @@
+services:
+  openvpn2mqtt:
+    image: pganansia/openvpn2mqtt:latest
+    container_name: openvpn2mqtt
+    hostname: openvpn2mqtt
+    # Aucun privilège : lecture seule du fichier d'état d'OpenVPN
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /run
+    environment:
+      - OVPN_NAME=OpenVPN
+      - OVPN_CLIENTS=phone=Phone,laptop=Laptop
+      - INTERVAL=30
+      - MQTT_HOST=${MQTT_HOST}
+      - MQTT_USER=${MQTT_USER}
+      - MQTT_PASS=${MQTT_PASS}
+      - MQTT_ID=openvpn2mqtt
+      - MQTT_TOPIC=openvpn
+      - MQTT_OPTIONS=-r
+    volumes:
+      - <path of the OpenVPN status directory>:/status:ro
+    restart: unless-stopped
