@@ -58,8 +58,7 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          no-cache: true
       # Image amd64 chargée localement pour l'analyse
       - name: Build amd64 image for scan
         uses: docker/build-push-action@v7.4.0
@@ -68,7 +67,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: openvpn2mqtt:scan
-          cache-from: type=gha
+          no-cache: true
       - name: Grype vulnerability scan
         id: scan
         uses: anchore/scan-action@v7.4.3

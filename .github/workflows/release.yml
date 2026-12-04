@@ -40,7 +40,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: openvpn2mqtt:scan
-          cache-from: type=gha
+          no-cache: true
       - name: Grype vulnerability scan
         id: scan
         uses: anchore/scan-action@v7.4.3
@@ -111,8 +111,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: true
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          no-cache: true
       # Signature de chaque image par son empreinte (digest), sur chaque registre
       - name: Sign images
         env:
