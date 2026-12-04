@@ -84,7 +84,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # Tags : 1.0.0, 1.0 et latest, sur les deux registres.
+      # Tags : X.Y.Z, X.Y et latest, sur les deux registres.
       # Labels OCI (version, date, révision) ajoutés automatiquement.
       - name: Docker metadata
         id: meta
