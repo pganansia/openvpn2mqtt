@@ -23,7 +23,7 @@ COPY --chmod=755 openvpn2mqtt.sh /app/openvpn2mqtt.sh
 COPY --chmod=755 entrypoint.sh /entrypoint.sh
 
 # Aucun privilège nécessaire : le fichier d'état est simplement lu
-USER nobody
+USER 65534:65534
 
 # Le conteneur est sain tant que les cycles de publication réussissent
 HEALTHCHECK --interval=2m --timeout=10s CMD ["/app/openvpn2mqtt.sh", "--healthcheck"]
