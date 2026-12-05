@@ -98,7 +98,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /run
+      - /run/openvpn2mqtt:uid=65534,gid=65534,mode=0700
     environment:
       - OVPN_NAME=OpenVPN
       - OVPN_CLIENTS=phone=Phone,laptop=Laptop
