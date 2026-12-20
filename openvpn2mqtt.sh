@@ -14,6 +14,10 @@ set -o pipefail
 # Variables d'environnement et valeurs par défaut
 ##################################################################
 STATUS_FILE="${STATUS_FILE:-/status/openvpn-status.log}"
+# Liste des clients écrite par openvpn-server (nom, état, expiration) :
+# les clients révoqués, expirés ou inconnus sont retirés de Home Assistant.
+# Absente ou vide (CLIENTS_FILE=""), les clients ne sont jamais retirés.
+CLIENTS_FILE="${CLIENTS_FILE-/status/clients.list}"
 # Nom de l'appareil dans Home Assistant
 OVPN_NAME="${OVPN_NAME:-OpenVPN}"
 # Clients connus, affichés même avant leur première connexion, avec un nom
@@ -88,19 +92,27 @@ trim() {
 }
 
 ##################################################################
-# Clients connus : ceux de OVPN_CLIENTS, puis tous ceux qui se
-# connectent. KNOWN : identifiant -> nom affiché dans Home Assistant
+# Clients connus. KNOWN : identifiant -> nom affiché dans Home Assistant
+# - avec la liste des clients (CLIENTS_FILE) : les clients valides,
+#   même jamais connectés ; les autres sont retirés de Home Assistant ;
+# - sans cette liste : ceux de OVPN_CLIENTS, puis ceux qui se connectent.
+# LABEL : noms d'affichage donnés par OVPN_CLIENTS
 ##################################################################
-declare -A KNOWN=() LAST_SEEN=() PREVIOUS=() DISCOVERED=()
+declare -A KNOWN=() LABEL=() LAST_SEEN=() PREVIOUS=() DISCOVERED=() VALID=() WARNED=()
+CLIENTS_OK=0
+CLIENTS_STATE=""
 IFS=',' read -r -a entries <<< "${OVPN_CLIENTS}"
 for entry in "${entries[@]}"; do
     entry="$(trim "${entry}")"
     [[ -n "${entry}" ]] || continue
     if [[ "${entry}" == *=* ]]; then
-        KNOWN["$(slug "$(trim "${entry%%=*}")")"]="$(trim "${entry#*=}")"
+        LABEL["$(slug "$(trim "${entry%%=*}")")"]="$(trim "${entry#*=}")"
     else
-        KNOWN["$(slug "${entry}")"]="${entry}"
+        LABEL["$(slug "${entry}")"]="${entry}"
     fi
+done
+for id in "${!LABEL[@]}"; do
+    KNOWN["${id}"]="${LABEL[${id}]}"
 done
 
 ##################################################################
@@ -133,6 +145,99 @@ publish_discovery_client() {
         --argjson dev "${DEVICE}" \
         '{name: $name, unique_id: $uid, state_topic: ($base + "/last_connection"),
           device_class: "timestamp", icon: "mdi:account-clock", device: $dev}')" -r
+}
+
+##################################################################
+# Lecture de la liste des clients (CLIENTS_FILE) :
+#   <nom> TAB <valid|revoked|expired> TAB <expiration ISO 8601 UTC>
+# Remplit VALID (identifiant -> nom du certificat) avec les clients
+# valides et non expirés. CLIENTS_OK=1 si la liste a pu être lue.
+##################################################################
+load_clients() {
+    local name state expires now ok=0
+    VALID=()
+    if [[ -z "${CLIENTS_FILE}" || ! -r "${CLIENTS_FILE}" ]]; then
+        CLIENTS_OK=0
+    else
+        now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        while IFS=$'\t' read -r name state expires; do
+            [[ -n "${name}" && "${name}" != \#* ]] || continue
+            # Même format de date des deux côtés : comparaison de chaînes
+            if [[ "${state}" == "valid" && ( -z "${expires}" || "${expires}" > "${now}" ) ]]; then
+                VALID["$(slug "${name}")"]="${name}"
+            fi
+        done < "${CLIENTS_FILE}" && ok=1
+        CLIENTS_OK="${ok}"
+    fi
+    # Journal uniquement lors d'un changement
+    if [[ "${CLIENTS_STATE}" != "${CLIENTS_OK}" ]]; then
+        if (( CLIENTS_OK == 1 )); then
+            log "Client list ${CLIENTS_FILE}: revoked, expired and unknown clients are removed"
+        elif [[ -n "${CLIENTS_FILE}" ]]; then
+            log "Client list ${CLIENTS_FILE} not found: clients are never removed"
+        fi
+        CLIENTS_STATE="${CLIENTS_OK}"
+    fi
+}
+
+# Vide un topic retenu (message vide, retenu)
+clear_topic() {
+    if ! mosquitto_pub -i "${MQTT_ID}" -t "$1" -r -n; then
+        log "MQTT publish failed for topic $1"
+        return 1
+    fi
+}
+
+##################################################################
+# Retire un client : entités Home Assistant supprimées (configuration
+# de découverte vide) et topics d'état vidés
+##################################################################
+remove_client() {
+    local id="$1" uid="${DEVICE_ID}_$1" failed=0 topic
+    if [[ "${HA_DISCOVERY}" == "true" ]]; then
+        clear_topic "${HA_DISCOVERY_PREFIX}/binary_sensor/${uid}/config" || failed=1
+        clear_topic "${HA_DISCOVERY_PREFIX}/sensor/${uid}_last_connection/config" || failed=1
+    fi
+    for topic in state attributes last_connection; do
+        clear_topic "${MQTT_TOPIC}/${id}/${topic}" || failed=1
+    done
+    unset 'KNOWN[$id]' 'DISCOVERED[$id]' 'PREVIOUS[$id]' 'LAST_SEEN[$id]'
+    return "${failed}"
+}
+
+##################################################################
+# Entités orphelines : configurations de découverte retenues par le
+# broker pour des clients qui ne sont plus valides (révoqués avant
+# cette version, autorité de certification recréée, client renommé…)
+##################################################################
+remove_orphans() {
+    local topic type object rest id
+    local -A orphans=()
+    # mosquitto_sub lit hôte, port et identifiants dans son fichier
+    # d'options ; il s'arrête au bout de quelques secondes (-W)
+    while IFS= read -r topic; do
+        type="${topic#"${HA_DISCOVERY_PREFIX}"/}"
+        object="${type#*/}"
+        type="${type%%/*}"
+        object="${object%/config}"
+        [[ "${object}" == "${DEVICE_ID}"_* ]] || continue
+        rest="${object#"${DEVICE_ID}"_}"
+        if [[ "${type}" == "sensor" ]]; then
+            [[ "${rest}" == *_last_connection ]] || continue
+            id="${rest%_last_connection}"
+        elif [[ "${type}" == "binary_sensor" ]]; then
+            id="${rest}"
+        else
+            continue
+        fi
+        [[ -n "${VALID[${id}]:-}" ]] || orphans["${id}"]=1
+    done < <(mosquitto_sub -i "${MQTT_ID}_cleanup" --retained-only -W 5 -F '%t' \
+        -t "${HA_DISCOVERY_PREFIX}/binary_sensor/+/config" \
+        -t "${HA_DISCOVERY_PREFIX}/sensor/+/config" 2> /dev/null)
+    for id in "${!orphans[@]}"; do
+        log "Removing ${id} from Home Assistant: no valid certificate"
+        remove_client "${id}"
+    done
 }
 
 ##################################################################
@@ -224,17 +329,49 @@ run_once() {
         return 1
     fi
 
-    # Republication périodique de la découverte
+    # Republication périodique de la découverte, et recherche des
+    # entités orphelines au même rythme
+    local refresh=0
     if [[ "${HA_DISCOVERY}" == "true" ]] && (( now - LAST_DISCOVERY >= DISCOVERY_REFRESH )); then
         DISCOVERED=()
         publish_discovery_global || failed=1
         LAST_DISCOVERY="${now}"
+        refresh=1
     fi
 
-    # Nouveaux clients rencontrés, nommés d'après leur certificat
-    for id in "${!C_NAME[@]}"; do
-        [[ -n "${KNOWN[${id}]:-}" ]] || KNOWN["${id}"]="${C_NAME[${id}]}"
-    done
+    load_clients
+    if (( CLIENTS_OK == 1 )); then
+        # Clients qui ne sont plus valides (révoqués, expirés, absents)
+        for id in "${!KNOWN[@]}"; do
+            if [[ -z "${VALID[${id}]:-}" ]]; then
+                if [[ -n "${LABEL[${id}]:-}" && -z "${DISCOVERED[${id}]:-}" ]]; then
+                    log "Removing ${KNOWN[${id}]}: listed in OVPN_CLIENTS but no valid certificate (remove it from OVPN_CLIENTS)"
+                else
+                    log "Removing ${KNOWN[${id}]}: no valid certificate"
+                fi
+                remove_client "${id}" || failed=1
+            fi
+        done
+        # Clients valides, même jamais connectés
+        for id in "${!VALID[@]}"; do
+            [[ -n "${KNOWN[${id}]:-}" ]] || KNOWN["${id}"]="${LABEL[${id}]:-${VALID[${id}]}}"
+        done
+        # Client révoqué encore connecté (connexion ouverte avant la révocation)
+        for id in "${!C_NAME[@]}"; do
+            if [[ -z "${VALID[${id}]:-}" && -z "${WARNED[${id}]:-}" ]]; then
+                log "Warning: ${C_NAME[${id}]} is connected without a valid certificate (restart OpenVPN to disconnect it)"
+                WARNED["${id}"]=1
+            fi
+        done
+        if (( refresh == 1 )); then
+            remove_orphans
+        fi
+    else
+        # Nouveaux clients rencontrés, nommés d'après leur certificat
+        for id in "${!C_NAME[@]}"; do
+            [[ -n "${KNOWN[${id}]:-}" ]] || KNOWN["${id}"]="${C_NAME[${id}]}"
+        done
+    fi
 
     for id in "${!KNOWN[@]}"; do
         name="${KNOWN[${id}]}"
