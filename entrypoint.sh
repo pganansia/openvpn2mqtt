@@ -28,6 +28,8 @@ export XDG_CONFIG_HOME="${RUN_DIR}"
         echo "-P ${MQTT_PASS}"
     fi
 } > "${RUN_DIR}/mosquitto_pub"
+# Mêmes options pour mosquitto_sub (recherche des entités orphelines)
+cp "${RUN_DIR}/mosquitto_pub" "${RUN_DIR}/mosquitto_sub"
 unset MQTT_PASS
 
 if [[ ! -r "${STATUS_FILE}" ]]; then
